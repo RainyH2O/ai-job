@@ -302,7 +302,7 @@
                 <el-checkbox v-model="userStore.user.preference.drE" label="" size="large">AI坐席延迟回复
                 </el-checkbox>
                 &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-                <el-input-number v-model="userStore.user.preference.dr" :min="0" :max="30"  size="small"></el-input-number>
+                <el-input-number v-model="userStore.user.preference.dr" :min="0"  size="small"></el-input-number>
                 &nbsp;秒
             </el-form-item>
 
