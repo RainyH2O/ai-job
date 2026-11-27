@@ -2,7 +2,7 @@
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-down_args=(down --rmi all --remove-orphans)
+down_args=(down --remove-orphans)
 
 for arg in "$@"; do
     case "$arg" in
@@ -11,7 +11,7 @@ for arg in "$@"; do
             ;;
         --help|-h)
             echo "Usage: $0 [--volumes|-v]"
-            echo "Remove this project's containers, network and service images; keep database data by default."
+            echo "Remove this project's containers and network; keep service images and database data by default."
             echo "  --volumes, -v  Also delete database volumes and all stored data."
             exit 0
             ;;

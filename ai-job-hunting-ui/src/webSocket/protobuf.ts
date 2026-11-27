@@ -20,6 +20,7 @@ interface TechwolfMessageBody {
     templateId: number; // 2
     headTitle?: string; // 11
     text: string; // 3
+    dialog?: {type?: number; text?: string; operated?: boolean};
 }
 
 interface TechwolfMessage {
@@ -115,22 +116,25 @@ export class Message {
         return this.msg.buffer.slice(0, this.msg.byteLength);
     }
 
-    send() {
+    send(syncLocal = false): boolean {
         if (Tools.window.ChatWebsocket) {
             try {
                 Tools.window.ChatWebsocket.send(this);
             } catch (e) {
                 logRecorder.error("发送自定义消息失败", e);
+                return false;
             }
-            return;
+            if (syncLocal) this.publishLocalMessage();
+            return true;
         }
         if (this.msgObj.body.type === 3) {
             try {
                 Tools.window.ChatWebsocketImage.send(this);
             } catch (e) {
                 logRecorder.error("发送图片消息失败", e);
+                return false;
             }
-            return;
+            return true;
         }
 
         if (Tools.window.GeekChatCore) {
@@ -138,11 +142,30 @@ export class Message {
                 Tools.window.GeekChatCore.getInstance().getClient().client.send(this);
             } catch (e) {
                 logRecorder.warn("发送自定义消息失败; boss可能更新了1，请反馈", e)
+                return false;
             }
-            return;
+            return true;
         }
 
         logRecorder.warn("发送自定义消息失败; boss可能更新了，请反馈")
+        return false;
+    }
+    private publishLocalMessage(): void {
+        try {
+            const message = this.msgObj;
+            // Use the page's message stream so its conversation, list and delivery handlers stay in sync.
+            Tools.window.ChatWebsocket.message$.next([{
+                ...message,
+                from: {...message.from, uid: Number(message.from.uid),
+                    name: Tools.window._PAGE.name, avatar: Tools.window._PAGE.tinyAvatar},
+                to: {...message.to, uid: Number(message.to.uid)},
+                mid: Number(message.mid), cmid: Number(message.cmid), time: Number(message.time),
+                isSelf: true, newSubmit: true, status: 0,
+            }]);
+        } catch (e) {
+            // The message has already been sent; a UI failure must not cause a duplicate retry.
+            logRecorder.warn("消息已发送，但本地聊天状态同步失败", e);
+        }
     }
 }
 

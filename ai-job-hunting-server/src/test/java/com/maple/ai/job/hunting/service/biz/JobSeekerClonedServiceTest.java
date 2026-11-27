@@ -30,6 +30,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -76,6 +77,33 @@ class JobSeekerClonedServiceTest {
         assertEquals(List.of(3), result.getAnswerTypeList());
         assertEquals("", result.getAnswerContent());
         verify(msgSessionService, never()).trySetMsgSessionStop(anyString(), anyBoolean());
+    }
+
+    @Test
+    void identifiesManualRepliesExplicitlyWhenCheckingSessionStops() {
+        JobSeekerClonedParam request = new JobSeekerClonedParam("hello", "job-1", null);
+        request.setManualReply(true);
+        when(aiServiceFacade.sessionChat("session-1", "hello"))
+                .thenReturn(new ChatSessionResult("session-1", "COMMAND_NO_REPLY"));
+
+        service.ask(request);
+
+        verify(msgSessionService).msgSessionStop("job-1", true);
+    }
+
+    @Test
+    void explicitManualRetriesAreNotBlockedByTheAutomaticQuestionCache() {
+        JobSeekerClonedParam request = new JobSeekerClonedParam("hello", "job-1", null);
+        request.setManualReply(true);
+        lenient().when(questionCache.contains(anyString())).thenReturn(true);
+        when(aiServiceFacade.sessionChat("session-1", "hello"))
+                .thenReturn(new ChatSessionResult("session-1", "retry reply"));
+
+        JobSeekerClonedResultVO result = service.ask(request);
+
+        assertEquals(List.of(1), result.getAnswerTypeList());
+        assertEquals("retryreply", result.getAnswerContent());
+        verify(msgSessionService).msgSessionStop("job-1", true);
     }
 
     @Test

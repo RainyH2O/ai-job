@@ -231,7 +231,7 @@ export class MessageCache {
     /**
      * 检查是否处理过消息
      * @param bossId - Boss ID
-     * @param text - 消息内容，仅前 10 位参与计算
+     * @param text - 完整消息标识
      * @returns 是否已处理
      */
     public isMessageProcessed(bossId: number, text: string): boolean {
@@ -246,7 +246,7 @@ export class MessageCache {
     /**
      * 标记消息为已处理
      * @param bossId - Boss ID
-     * @param text - 消息内容，仅前 10 位参与计算
+     * @param text - 完整消息标识
      * @param expiration - 过期时间，单位毫秒（可选，默认 1 分钟）
      */
     public markMessageAsProcessed(bossId: number, text: string, expiration?: number): void {
@@ -263,12 +263,11 @@ export class MessageCache {
     /**
      * 生成唯一键
      * @param bossId - Boss ID
-     * @param text - 消息内容
+     * @param text - 完整消息标识
      * @returns 唯一键
      */
     private generateKey(bossId: number, text: string): string {
-        const trimmedText = text.slice(0, 10); // 截取前 10 位
-        return `${bossId}:${trimmedText}`;
+        return `${bossId}:${text}`;
     }
 }
 

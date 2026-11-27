@@ -1,6 +1,10 @@
 <template>
     <br/>
-    <el-button style="margin-left: 10px;" type="success" @click="handlerClick">重启当前会话AI坐席</el-button>
+    <el-button style="margin-left: 10px;" type="warning" :disabled="!hasCurrentConversation || currentManual || resuming || replying || batchReplying" @click="pauseCurrentChat">关闭当前会话AI坐席</el-button>
+    <el-button style="margin-left: 10px;" type="success" :loading="resuming" :disabled="replying || batchReplying" @click="resumeCurrentChat">重新启用当前会话AI坐席</el-button>
+    <el-button style="margin-left: 10px;" type="success" :loading="replying" :disabled="autoReplyEnabled || resuming || batchReplying" @click="replyCurrentChat">AI 回复当前会话</el-button>
+    <span style="margin-left: 10px;">{{ modeStatus }}{{ replyProgress ? '；' + replyProgress : '' }}</span>
+    <div style="margin: 8px 10px;" role="status" aria-live="polite">{{ activityStatus }}</div>
     
     <!-- 批量发送悬浮框（自定义非遮罩，不阻塞背景点击） -->
     <div v-if="batchSendDialogVisible" class="batch-send-float">
@@ -18,12 +22,171 @@
 </template>
 
 <script setup lang="ts">
-import {AiPower} from "../../platform/aiPower";
 import {ElMessage} from "../../utils/tools";
-import {BossOption} from "../../platform/bossPlatform";
-import {ref} from "vue";
+import {computed, ref, onUnmounted} from "vue";
 import {Message} from "../../webSocket/protobuf";
 import {Tools} from "../../platform/utils";
+import {getPendingConversations, getSelectedConversation, replyToConversation} from "../../platform/bossManualReply";
+import {canReplyToConversation} from "../../platform/manualReply";
+import {AiPower} from "../../platform/aiPower";
+import {BossOption} from "../../platform/bossPlatform";
+import {UserStore} from "../../stores";
+import {getConversationReplyRevision, isConversationManual, setConversationManual} from "../../platform/conversationReplyMode";
+import {getReplyActivityText} from "../../platform/replyActivity";
+import {LogRecorder} from "../../logging/record";
+
+const replyRecorder = new LogRecorder('AI回复')
+const resuming = ref(false)
+const replying = ref(false)
+const batchReplying = ref(false)
+const replyProgress = ref('')
+const hasCurrentConversation = ref(false)
+const currentManual = ref(false)
+const activityStatus = ref('')
+const autoReplyEnabled = computed(() => !!UserStore().user.aiSeatStatus && !currentManual.value)
+const modeStatus = computed(() => !hasCurrentConversation.value ? '请先选择一个会话' :
+    autoReplyEnabled.value ? '当前会话：自动回复' : '当前会话：手动回复')
+
+const syncReplyMode = () => {
+    const source = getSelectedConversation()
+    hasCurrentConversation.value = !!source
+    currentManual.value = !!source && isConversationManual(source.uid)
+    activityStatus.value = getReplyActivityText() || (UserStore().user.aiSeatStatus
+        ? 'AI 坐席已开启，等待对方新消息；请保持聊天页面打开'
+        : 'AI 坐席已关闭，可使用手动或批量 AI 回复')
+}
+
+const pauseCurrentChat = () => {
+    if (resuming.value || replying.value || batchReplying.value) return
+    const source = getSelectedConversation()
+    if (!source) {
+        ElMessage({type: 'info', message: '请先打开一个聊天窗口'})
+        return
+    }
+    setConversationManual(source.uid, true)
+    syncReplyMode()
+    ElMessage({type: 'success', message: '当前会话已切换为手动回复，其他会话不受影响'})
+}
+
+const resumeCurrentChat = async () => {
+    if (resuming.value || replying.value || batchReplying.value) return
+    const source = getSelectedConversation()
+    if (!source) {
+        ElMessage({type: 'info', message: '请先打开一个聊天窗口'})
+        return
+    }
+    resuming.value = true
+    const revision = getConversationReplyRevision(source.uid)
+    try {
+        await AiPower.updateAskStatus(BossOption.buildJobKey(source as any), false)
+        if (getConversationReplyRevision(source.uid) !== revision) {
+            ElMessage({type: 'info', message: '会话已有新的手动介入，已保留手动模式'})
+            return
+        }
+        setConversationManual(source.uid, false)
+        syncReplyMode()
+        ElMessage({type: 'success', message: '已重新启用当前会话 AI 坐席；' + modeStatus.value})
+    } catch (error: any) {
+        ElMessage({type: 'error', message: error?.message || String(error)})
+    } finally {
+        resuming.value = false
+    }
+}
+
+const replyCurrentChat = async () => {
+    if (autoReplyEnabled.value || resuming.value || replying.value || batchReplying.value) return
+    const source = getSelectedConversation()
+    if (!source) {
+        ElMessage({type: 'info', message: '请先打开一个聊天窗口'})
+        return
+    }
+    if (!canReplyToConversation(source)) {
+        ElMessage({type: 'info', message: '最后一条不是可处理的对方消息，已跳过'})
+        return
+    }
+    replying.value = true
+    replyProgress.value = '正在处理当前会话…'
+    try {
+        const result = await replyToConversation(source)
+        replyProgress.value = result === 'processed' ? 'AI 已处理；如需审核，请查看审核弹窗' : '已跳过：消息已处理、已变化或不支持该消息类型'
+    } catch (error: any) {
+        replyProgress.value = '处理失败，可以重试'
+        ElMessage({type: 'error', message: error?.message || String(error)})
+    } finally {
+        replying.value = false
+    }
+}
+
+const replyAllChats = async () => {
+    if (resuming.value || replying.value || batchReplying.value) return
+    batchReplying.value = true
+    let processed = 0, skipped = 0, failed = 0
+    let lastError = ''
+    try {
+        const sources = getPendingConversations()
+        if (!sources.length) {
+            replyProgress.value = UserStore().user.aiSeatStatus
+                ? '没有待处理的手动会话：自动模式会话不参加批量回复；可先关闭当前会话 AI 坐席'
+                : '没有可处理的对方消息：仅检查已加载会话；请加载更多会话后重试'
+            replyRecorder.info('【批量AI回复】' + replyProgress.value)
+            ElMessage({type: 'info', message: replyProgress.value})
+            return
+        }
+        replyProgress.value = `准备处理 ${sources.length} 个手动会话`
+        replyRecorder.info('【批量AI回复】' + replyProgress.value)
+        ElMessage({type: 'info', message: replyProgress.value})
+        checkAndCreateAIReplyButton()
+        for (let index = 0; index < sources.length; index++) {
+            replyProgress.value = `批量处理中 ${index + 1}/${sources.length}`
+            checkAndCreateAIReplyButton()
+            try {
+                if (await replyToConversation(sources[index]) === 'processed') processed++
+                else skipped++
+            } catch (error: any) {
+                failed++
+                lastError = error?.message || String(error)
+                replyRecorder.error(`【批量AI回复】联系人 ${sources[index].uid} 失败：${lastError}`)
+            }
+        }
+        replyProgress.value = `批量完成：处理 ${processed}，跳过 ${skipped}，失败 ${failed}（仅已加载的会话）`
+            + (lastError ? `；最后错误：${lastError}` : '')
+        replyRecorder.info('【批量AI回复】' + replyProgress.value)
+        ElMessage({type: failed ? 'warning' : 'success', message: replyProgress.value})
+    } catch (error: any) {
+        replyProgress.value = `批量回复失败：${error?.message || String(error)}`
+        replyRecorder.error('【批量AI回复】' + replyProgress.value)
+        ElMessage({type: 'error', message: replyProgress.value})
+    } finally {
+        batchReplying.value = false
+        checkAndCreateAIReplyButton()
+    }
+}
+
+const checkAndCreateAIReplyButton = () => {
+    const batchSendButton = document.querySelector('.batch-send-btn')
+    if (!batchSendButton?.parentElement) return
+    let button = batchSendButton.parentElement.querySelector<HTMLButtonElement>('.ai-manual-reply-btn')
+    if (!button) {
+        button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'ai-manual-reply-btn'
+        button.style.cssText = 'margin:10px 4px;padding:8px;background:#409eff;color:white;border:0;border-radius:4px;cursor:pointer;'
+        button.addEventListener('click', replyAllChats)
+    }
+    if (batchSendButton.nextElementSibling !== button) batchSendButton.after(button)
+    button.disabled = resuming.value || replying.value || batchReplying.value
+    button.textContent = batchReplying.value ? '批量 AI 回复中…' : '批量 AI 回复'
+    let status = batchSendButton.parentElement.querySelector<HTMLSpanElement>('.ai-reply-status')
+    if (!status) {
+        status = document.createElement('span')
+        status.className = 'ai-reply-status'
+        status.style.cssText = 'display:block;margin:4px 0;white-space:normal;font-size:12px;line-height:1.6;'
+        status.setAttribute('role', 'status')
+        status.setAttribute('aria-live', 'polite')
+    }
+    button.after(status)
+    status.textContent = [replyProgress.value, activityStatus.value].filter(Boolean).join('；')
+}
 
 // 批量发送相关状态
 const batchSendDialogVisible = ref(false)
@@ -166,31 +329,20 @@ const sendBatchMessage = () => {
     cleanupBatchUI()
 }
 
-setInterval(()=>{
+syncReplyMode()
+const buttonTimer = setInterval(()=>{
+    syncReplyMode()
     checkAndCreateBatchSendButton()
+    checkAndCreateAIReplyButton()
 }, 1000)
 
-const handlerClick = () => {
-
-    const element = document.querySelector('.friend-content.selected') as any;
-    const encryptJobId = element?.parentElement?.__vue__?.source?.encryptJobId;
-    if (!encryptJobId) {
-        ElMessage({
-            type: 'info',
-            message: '请先进入聊天窗口'
-        })
-        return;
-    }
-
-    const jobKey = BossOption.buildJobKey({encryptJobId: encryptJobId} as any);
-
-    AiPower.updateAskStatus(jobKey, false).then(_ => {
-        ElMessage({
-            type: 'success',
-            message: '已重新触发AI坐席'
-        })
-    })
-}
+onUnmounted(() => {
+    clearInterval(buttonTimer)
+    document.querySelector('.ai-manual-reply-btn')?.remove()
+    document.querySelector('.ai-reply-status')?.remove()
+    document.querySelector('.batch-send-btn')?.remove()
+    cleanupBatchUI()
+})
 
 </script>
 

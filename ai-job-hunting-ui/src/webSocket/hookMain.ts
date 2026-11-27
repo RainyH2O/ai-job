@@ -6,6 +6,7 @@ import {TechwolfChatProtocol, protoDefinition} from "./protobuf";
 import {AiPower} from "../platform/aiPower";
 import {LogRecorder} from "../logging/record";
 import {UserStore} from "../stores";
+import {getConversationReplyRevision, setConversationManual} from "../platform/conversationReplyMode";
 
 const originalWebSocket = Tools.window.WebSocket as typeof WebSocket;
 const TARGET_URL: string = 'chat';
@@ -19,7 +20,7 @@ let sendInterceptor: ((data: any) => any) | null = null;
 let receiveInterceptor: ((data: any) => any) | null = null;
 
 //======================================================================================================================
-let hookMap = new Map()
+const hookedSockets = new WeakSet<WebSocket>()
 let hookPrototype = false
 
 class WebSocketProxy extends originalWebSocket {
@@ -28,38 +29,12 @@ class WebSocketProxy extends originalWebSocket {
         url = url.replace(":443", "");
         const shouldHook = url.includes(TARGET_URL);
 
-        if (!shouldHook || hookMap.has(url)) {
+        if (!shouldHook) {
             return this;
         }
         hookPrototype = true;
-        hookMap.set(url, this)
+        hookReceiveForInstance(this);
         logRecorder.info("WS Hook success ", url)
-        const originalOnMessage = this.onmessage;
-
-        Object.defineProperty(this, 'onmessage', {
-            set: (fn: (event: MessageEvent) => void) => {
-                this.addEventListener('message', (event: MessageEvent) => {
-                    if (receiveInterceptor) {
-                        const modifiedData = receiveInterceptor(event.data);
-                        const clonedEvent = new MessageEvent('message', {
-                            data: modifiedData,
-                        });
-                        fn.call(this, clonedEvent);
-                    } else {
-                        fn.call(this, event);
-                    }
-                });
-            },
-            get: () => originalOnMessage,
-        });
-
-        const originalSend = this.send;
-        this.send = (data: any) => {
-            if (sendInterceptor) {
-                data = sendInterceptor(data);
-            }
-            return originalSend.call(this, data);
-        };
     }
 }
 
@@ -98,23 +73,21 @@ let hookReceived = false;
 
 function hookExistingWebSockets() {
 
-    const wsInstance = hookPrototype ? Tools.window.WebSocket : originalWebSocket;
-    const originalSend = hookPrototype ? Tools.window.WebSocket.prototype.send : originalWebSocket.prototype.send;
+    const originalSend = originalWebSocket.prototype.send;
 
     // Override the send method to capture instances and intercept data
-    wsInstance.prototype.send = function (data: any) {
-        if (hookPrototype) {
+    originalWebSocket.prototype.send = function (data: any) {
+        if (!this.url.includes(TARGET_URL)) {
             return originalSend.call(this, data);
         }
         if (!hookReceived) {
             logRecorder.info("WS Send Hook Start");
         }
-        if (!hookPrototype && sendInterceptor) {
+        if (sendInterceptor) {
             data = sendInterceptor(data);
         }
-        if (!hookMap.has(this.url) && !hookReceived) {
+        if (!hookedSockets.has(this)) {
             hookReceived = true;
-            hookMap.set(this.url, this);
             hookReceiveForInstance(this);
             logRecorder.info("WS Send Hook Success");
         }
@@ -132,21 +105,11 @@ function hookExistingWebSockets() {
  * Add receive hook for a specific WebSocket instance
  */
 function hookReceiveForInstance(wsInstance: WebSocket) {
-    // If the instance already has an onmessage handler
-    if (wsInstance.onmessage) {
-        const originalOnMessage = wsInstance.onmessage;
-        wsInstance.onmessage = function (event: MessageEvent) {
-            if (receiveInterceptor) {
-                const modifiedData = receiveInterceptor(event.data);
-                const clonedEvent = new MessageEvent('message', {
-                    data: modifiedData,
-                });
-                return originalOnMessage.call(this, clonedEvent);
-            }
-
-            return originalOnMessage.call(this, event);
-        };
-    }
+    if (hookedSockets.has(wsInstance)) return;
+    hookedSockets.add(wsInstance);
+    wsInstance.addEventListener('message', (event: MessageEvent) => {
+        if (receiveInterceptor) receiveInterceptor(event.data);
+    });
 }
 
 /**
@@ -191,6 +154,7 @@ setSendInterceptor((data) => {
     }
 
     // 不是ai发送的消息；用户手动介入了
+    if (msgText !== "start") setConversationManual(toUid, true);
     let bossUserCache = BossOption.getBossUserInfoByCache(toUid);
     if (!bossUserCache) {
         return data;
@@ -203,14 +167,21 @@ setSendInterceptor((data) => {
             return;
         }
         // 启动ai交流
+        const revision = getConversationReplyRevision(toUid);
         AiPower.updateAskStatus(BossOption.buildJobKey(bossUserCache), false)
-            .then(resp => logRecorder.info(`[${bossUserCache?.jobTitle}] 命令启动AI交流：${resp.data.data}`))
+            .then(resp => {
+                if (getConversationReplyRevision(toUid) !== revision) return;
+                setConversationManual(toUid, false);
+                logRecorder.info(`[${bossUserCache?.jobTitle}] 命令启动AI交流：${resp.data.data}`);
+            })
+            .catch(error => logRecorder.error('【AI回复】启动会话失败', error?.message || String(error)))
         return;
     }
 
     // 不是启动命令，则停止ai交流
     AiPower.updateAskStatus(BossOption.buildJobKey(bossUserCache), true)
         .then(resp => logRecorder.info(`[${bossUserCache?.jobTitle}] 手动介入关闭AI交流：${resp.data.data}`))
+        .catch(error => logRecorder.error('【AI回复】同步手动模式失败；本页已暂停自动回复', error?.message || String(error)))
     return data;
 });
 
@@ -241,7 +212,7 @@ setReceiveInterceptor((data) => {
         `messageType=${wsData.messages[0].type ?? "unknown"}`,
         `bodyType=${wsData.messages[0].body?.type ?? "unknown"}`
     ].join(";");
-    if (pageUid === fromUid) {
+    if (String(pageUid) === String(fromUid)) {
         logger.debug("接收到自己的消息='" + msgBody + "'")
         return data;
     }
@@ -252,12 +223,13 @@ setReceiveInterceptor((data) => {
 
     // 可能存在配置还未加载，导致这里的aiSeatStatus状态不对（消息页面刷新后第一次可能出现）
     if (!userStore.user.aiSeatStatus) {
-        logger.info("AI坐席未开启结束-前置")
+        logRecorder.info("【AI回复】收到对方消息，已跳过：全局 AI 坐席未开启")
         return data;
     }
 
     let bossOption: BossOption = new BossOption()
-    bossOption.handlerBossMessage(wsData, fromUid, msgBody, diagnosticInfo).then();
+    bossOption.handlerBossMessage(wsData, fromUid, msgBody, diagnosticInfo)
+        .catch(error => logger.error("自动回复处理失败", error));
     return data;
 });
 

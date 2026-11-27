@@ -60,7 +60,7 @@
 </template>
 
 <script setup lang="ts">
-import {ref, onMounted, watch} from 'vue';
+import {ref, onMounted, onUnmounted, watch} from 'vue';
 import {LogRecorder} from '../../logging/record';
 
 // 创建日志记录器实例
@@ -81,7 +81,7 @@ const filter = ref({
 
 // 获取当前页的日志
 const fetchLogs = () => {
-    let allLogs = logRecorder.getLogs(1, logRecorder.getLogCount());
+    let allLogs = logRecorder.getLogs(1, logRecorder.getLogCount()).reverse();
 
 // 应用时间范围筛选
     if (filter.value.timeRange?.length === 2) {
@@ -108,6 +108,7 @@ const fetchLogs = () => {
 
     // 分页
     totalLogs.value = allLogs.length;
+    currentPage.value = Math.min(currentPage.value, Math.max(1, Math.ceil(totalLogs.value / pageSize.value)));
     const startIndex = (currentPage.value - 1) * pageSize.value;
     logs.value = allLogs.slice(startIndex, startIndex + pageSize.value) as any;
 };
@@ -130,10 +131,15 @@ const clearLogs = () => {
     fetchLogs();
 };
 
-// 组件挂载时初始化获取一次日志
+let refreshTimer: ReturnType<typeof setInterval>;
+
+// 组件挂载后实时刷新日志
 onMounted(() => {
     fetchLogs();
+    refreshTimer = setInterval(fetchLogs, 1000);
 });
+
+onUnmounted(() => clearInterval(refreshTimer));
 </script>
 
 <style scoped>
